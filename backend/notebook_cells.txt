@@ -1,0 +1,942 @@
+Total code cells: 19
+
+================================================================================
+CELL 0: 2203 chars
+================================================================================
+!pip install -q kaggle imbalanced-learn scikit-learn tensorflow \
+              matplotlib seaborn pandas numpy scipy tqdm optuna
+
+from IPython.display import clear_output
+clear_output(wait=True)
+
+import os, sys, json, time, warnings, pickle, shutil
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import seaborn as sns
+from scipy import stats
+from tqdm.notebook import tqdm
+
+from sklearn.model_selection import (StratifiedKFold, train_test_split,
+                                      RepeatedStratifiedKFold)
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.metrics import (accuracy_score, precision_score, recall_score,
+                              f1_score, confusion_matrix, classification_report,
+                              roc_auc_score, roc_curve)
+from sklearn.utils.class_weight import compute_class_weight
+from sklearn.feature_selection import mutual_info_classif, SelectKBest
+
+from imblearn.over_sampling import SMOTE
+
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers, Model, regularizers
+from tensorflow.keras.callbacks import (ModelCheckpoint, EarlyStopping,
+                                         ReduceLROnPlateau, CSVLogger)
+from tensorflow.keras.losses import CategoricalCrossentropy
+from tensorflow.keras.utils import to_categorical
+
+try:
+    from tensorflow.keras.optimizers import AdamW
+except ImportError:
+    from tensorflow.keras.optimizers.experimental import AdamW
+
+import optuna
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+warnings.filterwarnings('ignore')
+
+SEED = 42
+os.environ['PYTHONHASHSEED']      = str(SEED)
+os.environ['TF_DETERMINISTIC_OPS'] = '1'
+np.random.seed(SEED)
+tf.random.set_seed(SEED)
+
+plt.rcParams.update({
+    'font.family': 'serif', 'font.size': 11,
+    'axes.titlesize': 12, 'axes.labelsize': 11,
+    'legend.fontsize': 10, 'figure.dpi': 120,
+    'savefig.dpi': 300, 'savefig.bbox': 'tight',
+})
+
+print(f"TensorFlow : {tf.__version__}")
+print(f"GPU        : {tf.config.list_physical_devices('GPU')}")
+print(f"Ready      : {datetime.now():%Y-%m-%d %H:%M:%S}")
+
+================================================================================
+CELL 1: 1725 chars
+================================================================================
+from google.colab import drive
+drive.mount('/content/drive', force_remount=False)
+
+# ── Project root (same as v1) ────────────────────────────────────────────────
+ROOT      = Path('/content/drive/MyDrive/DSERN_SleepDisorder')
+CKPT_DIR  = ROOT / 'checkpoints'
+DATA_DIR  = ROOT / 'data'
+FIG_DIR   = ROOT / 'figures'
+MODEL_DIR = ROOT / 'models'
+LOG_DIR   = ROOT / 'logs'
+
+for d in [CKPT_DIR, DATA_DIR, FIG_DIR, MODEL_DIR, LOG_DIR]:
+    d.mkdir(parents=True, exist_ok=True)
+
+# ── Load preprocessed data saved by v1 ───────────────────────────────────────
+X           = np.load(DATA_DIR / 'X.npy')
+y           = np.load(DATA_DIR / 'y.npy')
+X_trainval  = np.load(DATA_DIR / 'X_trainval.npy')
+X_test      = np.load(DATA_DIR / 'X_test.npy')
+y_trainval  = np.load(DATA_DIR / 'y_trainval.npy')
+y_test      = np.load(DATA_DIR / 'y_test.npy')
+
+with open(DATA_DIR / 'metadata.json', 'r') as f:
+    meta = json.load(f)
+
+FEAT_NAMES  = meta['feature_names']
+CLASS_NAMES = meta['class_names']
+INPUT_DIM   = meta['input_dim']
+NUM_CLASSES = meta['num_classes']
+
+# ── Load v1 results for comparison ───────────────────────────────────────────
+with open(MODEL_DIR / 'results.json', 'r') as f:
+    v1_results = json.load(f)
+
+comp_df = pd.read_csv(MODEL_DIR / 'comparison_table.csv')
+
+print(f"Loaded from Drive:")
+print(f"  X            : {X.shape}")
+print(f"  X_trainval   : {X_trainval.shape}")
+print(f"  X_test       : {X_test.shape}")
+print(f"  Features     : {INPUT_DIM}  ({len(FEAT_NAMES)} names)")
+print(f"  Classes      : {NUM_CLASSES} -> {CLASS_NAMES}")
+print(f"\nv1 Single acc  : {v1_results['single_model']['accuracy']*100:.2f}%")
+print(f"v1 Ensemble acc: {v1_results['ensemble']['accuracy']*100:.2f}%")
+print(f"Target baseline: 92.92%")
+
+================================================================================
+CELL 2: 1416 chars
+================================================================================
+# ════════════════════════════════════════════════════════════════════════════
+#  SE block and Residual block — reused by the Slim DSERN in Fix 2.
+# ════════════════════════════════════════════════════════════════════════════
+
+def se_block(x, ratio: int = 8):
+    units = x.shape[-1]
+    se = layers.Dense(max(units // ratio, 4), activation='relu',
+                      use_bias=False,
+                      kernel_regularizer=regularizers.l2(1e-3))(x)
+    se = layers.Dense(units, activation='sigmoid',
+                      use_bias=False,
+                      kernel_regularizer=regularizers.l2(1e-3))(se)
+    return layers.Multiply()([x, se])
+
+
+def residual_se_block(x, units: int, dropout: float = 0.3, ratio: int = 8):
+    shortcut = x
+    if int(shortcut.shape[-1]) != units:
+        shortcut = layers.Dense(units, use_bias=False)(shortcut)
+        shortcut = layers.BatchNormalization(momentum=0.9)(shortcut)
+
+    h = layers.Dense(units, kernel_regularizer=regularizers.l2(1e-3))(x)
+    h = layers.BatchNormalization(momentum=0.9)(h)
+    h = layers.Activation('gelu')(h)
+    h = layers.Dropout(dropout)(h)
+
+    h = layers.Dense(units, kernel_regularizer=regularizers.l2(1e-3))(h)
+    h = layers.BatchNormalization(momentum=0.9)(h)
+    h = se_block(h, ratio=ratio)
+
+    out = layers.Add()([h, shortcut])
+    out = layers.Activation('gelu')(out)
+    return out
+
+
+print("Core architecture functions defined.")
+
+================================================================================
+CELL 3: 2103 chars
+================================================================================
+# ══════════════════════════════════════════════════════════════════════
+#  FIX 1: Select top-K informative features and drop noisy ones.
+#  Rationale: 23 features with 374 samples -> ~16 samples/feature.
+#  MI-based selection removes redundant engineered columns.
+# ══════════════════════════════════════════════════════════════════════
+
+mi_scores  = mutual_info_classif(X_trainval, y_trainval,
+                                  random_state=SEED, n_neighbors=5)
+mi_ranking = np.argsort(mi_scores)[::-1]
+
+K_FEATURES = 16          # tune: try 14, 16, 18
+
+selector   = SelectKBest(mutual_info_classif, k=K_FEATURES)
+selector.fit(X_trainval, y_trainval)
+
+X_tv_sel   = selector.transform(X_trainval).astype(np.float32)
+X_te_sel   = selector.transform(X_test).astype(np.float32)
+X_sel      = selector.transform(X).astype(np.float32)
+
+selected_names = [FEAT_NAMES[i] for i in np.where(selector.get_support())[0]]
+dropped_names  = [FEAT_NAMES[i] for i in np.where(~selector.get_support())[0]]
+
+print(f"  Selected ({K_FEATURES}): {selected_names}")
+print(f"  Dropped  ({len(dropped_names)}): {dropped_names}")
+
+# ── MI bar chart ──────────────────────────────────────────────────────
+fig, ax = plt.subplots(figsize=(14, 5))
+colours = ['#1565C0' if s else '#BDBDBD'
+           for s in selector.get_support()[mi_ranking]]
+ax.bar(range(len(FEAT_NAMES)),
+       mi_scores[mi_ranking],
+       color=colours, edgecolor='k', lw=0.4)
+ax.set_xticks(range(len(FEAT_NAMES)))
+ax.set_xticklabels([FEAT_NAMES[i].replace('_', ' ')
+                    for i in mi_ranking],
+                   rotation=45, ha='right', fontsize=8)
+ax.set(ylabel='Mutual Information Score',
+       title=f'Feature Selection -- Top {K_FEATURES} kept (blue), '
+             f'{len(dropped_names)} dropped (grey)')
+ax.axvline(K_FEATURES - 0.5, color='red', lw=1.5, linestyle='--',
+           label='Selection cut-off')
+ax.legend(); ax.grid(axis='y', alpha=0.3)
+plt.tight_layout()
+plt.savefig(FIG_DIR / 'fix1_feature_selection.png')
+plt.show()
+
+INPUT_DIM_SEL = K_FEATURES
+print(f"\n  New input dimension : {INPUT_DIM_SEL}")
+print("FIX 1 complete.")
+
+================================================================================
+CELL 4: 2402 chars
+================================================================================
+# ══════════════════════════════════════════════════════════════════════
+#  FIX 2: Shrink the model drastically.
+#  Current : 66,435 params = 177 params/sample   <- PROBLEM
+#  Target  :  ~7000 params =  21 params/sample   <- healthy
+#  Rule of thumb: n_params < n_samples / 10
+# ══════════════════════════════════════════════════════════════════════
+
+def build_dsern_slim(input_dim : int,
+                     num_classes: int,
+                     units      : tuple = (48, 48),
+                     head_units : int   = 24,
+                     dropouts   : tuple = (0.40, 0.30, 0.15),
+                     lr         : float = 8e-4,
+                     weight_decay: float = 5e-4,
+                     label_smoothing: float = 0.05) -> Model:
+    """
+    Slim DSERN -- same topology, drastically fewer parameters.
+    Designed for n_samples < 500.
+    """
+    L2  = 5e-4
+    inp = layers.Input(shape=(input_dim,), name='input')
+
+    # Stem
+    x = layers.Dense(units[0],
+                     kernel_regularizer=regularizers.l2(L2),
+                     name='stem')(inp)
+    x = layers.BatchNormalization(momentum=0.9)(x)
+    x = layers.Activation('gelu')(x)
+    x = layers.Dropout(dropouts[0])(x)
+
+    # Residual SE Block
+    x = residual_se_block(x, units=units[1],
+                          dropout=dropouts[1], ratio=4)
+
+    # Head
+    x = layers.Dense(head_units,
+                     kernel_regularizer=regularizers.l2(L2),
+                     name='head')(x)
+    x = layers.BatchNormalization(momentum=0.9)(x)
+    x = layers.Activation('gelu')(x)
+    x = layers.Dropout(dropouts[2])(x)
+
+    out = layers.Dense(num_classes, activation='softmax',
+                       name='output')(x)
+
+    model = Model(inputs=inp, outputs=out, name='DSERN_slim')
+
+    try:
+        opt = AdamW(learning_rate=lr, weight_decay=weight_decay)
+    except Exception:
+        opt = keras.optimizers.Adam(learning_rate=lr)
+
+    model.compile(
+        optimizer=opt,
+        loss=CategoricalCrossentropy(label_smoothing=label_smoothing),
+        metrics=['accuracy'])
+    return model
+
+
+# ── Sanity check ─────────────────────────────────────────────────────
+_slim = build_dsern_slim(INPUT_DIM_SEL, NUM_CLASSES)
+_slim.summary(line_length=65)
+print(f"\n  Slim total params   : {_slim.count_params():,}")
+print(f"  Params / sample     : {_slim.count_params()/len(X_trainval):.1f}")
+del _slim
+print("FIX 2 complete.")
+
+================================================================================
+CELL 5: 1996 chars
+================================================================================
+# ══════════════════════════════════════════════════════════════════════
+#  FIX 3: Cosine annealing with linear warm-up.
+#  Smoother optimisation landscape than ReduceLROnPlateau alone.
+#  Compatible with both Keras 2.x and Keras 3.x.
+# ══════════════════════════════════════════════════════════════════════
+
+class CosineWarmupLR(keras.callbacks.Callback):
+    """Linear warm-up for `warmup_epochs`, then cosine decay to `min_lr`."""
+    def __init__(self, total_epochs, warmup_epochs=15,
+                 lr_max=8e-4, lr_min=1e-6):
+        super().__init__()
+        self.total   = total_epochs
+        self.warmup  = warmup_epochs
+        self.lr_max  = lr_max
+        self.lr_min  = lr_min
+
+    def _set_lr(self, lr):
+        """Set learning rate -- works on both Keras 2.x and 3.x."""
+        try:
+            self.model.optimizer.learning_rate.assign(lr)
+        except Exception:
+            try:
+                import keras.backend as K
+                K.set_value(self.model.optimizer.learning_rate, lr)
+            except Exception:
+                self.model.optimizer.lr = lr
+
+    def _get_lr(self):
+        """Get current learning rate — works on both Keras 2.x and 3.x."""
+        try:
+            return float(self.model.optimizer.learning_rate.numpy())
+        except Exception:
+            try:
+                return float(self.model.optimizer.learning_rate)
+            except Exception:
+                return float(self.model.optimizer.lr)
+
+    def on_epoch_begin(self, epoch, logs=None):
+        if epoch < self.warmup:
+            lr = self.lr_max * (epoch + 1) / self.warmup
+        else:
+            progress = (epoch - self.warmup) / max(self.total - self.warmup, 1)
+            lr = self.lr_min + 0.5 * (self.lr_max - self.lr_min) * \
+                 (1 + np.cos(np.pi * progress))
+        self._set_lr(lr)
+
+    def on_epoch_end(self, epoch, logs=None):
+        logs = logs or {}
+        logs['lr'] = self._get_lr()
+
+
+print("FIX 3 -- CosineWarmupLR callback defined.")
+
+================================================================================
+CELL 6: 3609 chars
+================================================================================
+# ══════════════════════════════════════════════════════════════════════
+#  FIX 4: Replace single 5-fold CV with Repeated Stratified K-Fold.
+#  3 repetitions x 5 folds = 15 estimates -> std halves.
+# ══════════════════════════════════════════════════════════════════════
+
+N_REPEATS  = 3
+N_SPLITS   = 5
+TOTAL_MAX_EPOCHS = 350
+WARMUP_EP        = 15
+
+rskf        = RepeatedStratifiedKFold(n_splits=N_SPLITS,
+                                       n_repeats=N_REPEATS,
+                                       random_state=SEED)
+rskf_models    = []
+rskf_records   = []
+rskf_histories = []
+
+print(f"Running {N_REPEATS}x{N_SPLITS} Repeated Stratified CV ...\n")
+t0 = time.time()
+
+for fold_idx, (tr_idx, val_idx) in enumerate(
+        rskf.split(X_tv_sel, y_trainval)):
+
+    rep  = fold_idx // N_SPLITS + 1
+    fold = fold_idx %  N_SPLITS + 1
+    print(f"  Rep {rep}/{N_REPEATS} Fold {fold}/{N_SPLITS} ", end='', flush=True)
+
+    X_tr,  X_val  = X_tv_sel[tr_idx],  X_tv_sel[val_idx]
+    y_tr,  y_val  = y_trainval[tr_idx], y_trainval[val_idx]
+
+    # SMOTE
+    min_cls = int(np.bincount(y_tr).min())
+    k_nb    = min(5, min_cls - 1)
+    if k_nb >= 1:
+        X_tr, y_tr = SMOTE(random_state=SEED + fold_idx,
+                            k_neighbors=k_nb).fit_resample(X_tr, y_tr)
+
+    y_tr_cat  = to_categorical(y_tr,  NUM_CLASSES)
+    y_val_cat = to_categorical(y_val, NUM_CLASSES)
+
+    cw = compute_class_weight('balanced',
+                               classes=np.unique(y_tr), y=y_tr)
+
+    # Fresh slim model
+    m = build_dsern_slim(INPUT_DIM_SEL, NUM_CLASSES)
+
+    ckpt_path = str(CKPT_DIR / f'rskf_{rep:02d}_{fold:02d}.weights.h5')
+    cbs = [
+        ModelCheckpoint(ckpt_path, monitor='val_accuracy',
+                        save_best_only=True,
+                        save_weights_only=True, verbose=0),
+        EarlyStopping(monitor='val_accuracy',
+                      patience=60, restore_best_weights=True, verbose=0),
+        CosineWarmupLR(total_epochs=TOTAL_MAX_EPOCHS,
+                       warmup_epochs=WARMUP_EP),
+        CSVLogger(str(LOG_DIR / f'rskf_{rep:02d}_{fold:02d}.csv')),
+    ]
+
+    hist = m.fit(X_tr, y_tr_cat,
+                 validation_data = (X_val, y_val_cat),
+                 epochs          = TOTAL_MAX_EPOCHS,
+                 batch_size      = 32,
+                 callbacks       = cbs,
+                 class_weight    = dict(enumerate(cw)),
+                 verbose         = 0)
+
+    m.load_weights(ckpt_path)
+    rskf_models.append(m)
+    rskf_histories.append(hist.history)
+
+    y_p = np.argmax(m.predict(X_val, verbose=0), axis=1)
+    rec = {
+        'rep'      : rep, 'fold': fold,
+        'accuracy' : accuracy_score(y_val, y_p),
+        'precision': precision_score(y_val, y_p, average='weighted',
+                                      zero_division=0),
+        'recall'   : recall_score(y_val, y_p,    average='weighted',
+                                   zero_division=0),
+        'f1'       : f1_score(y_val, y_p,        average='weighted',
+                               zero_division=0),
+        'epochs'   : len(hist.history['loss']),
+    }
+    rskf_records.append(rec)
+    print(f"Acc={rec['accuracy']:.4f}  F1={rec['f1']:.4f}")
+
+rskf_df = pd.DataFrame(rskf_records)
+rskf_df.to_csv(LOG_DIR / 'rskf_results.csv', index=False)
+
+print(f"\n{'---'*18}")
+print(f"  {N_REPEATS}x{N_SPLITS} RSKF Results  "
+      f"({(time.time()-t0)/60:.1f} min)")
+print(f"{'---'*18}")
+for col in ['accuracy', 'precision', 'recall', 'f1']:
+    print(f"  {col:12s}: "
+          f"{rskf_df[col].mean():.4f} +/- {rskf_df[col].std():.4f}")
+print(f"{'---'*18}")
+print("FIX 4 complete.")
+
+================================================================================
+CELL 7: 2935 chars
+================================================================================
+# ══════════════════════════════════════════════════════════════════════
+#  FIX 5: Correct ensemble -- train M models on the FULL X_tv_sel
+#  with different random seeds, then average softmax on X_te_sel.
+# ══════════════════════════════════════════════════════════════════════
+
+M_SEEDS = [42, 43, 44, 45, 46, 47, 48]    # 7 members
+
+def get_smote_data(seed):
+    min_cls = int(np.bincount(y_trainval).min())
+    k_nb    = min(5, min_cls - 1)
+    Xs, ys  = SMOTE(random_state=seed,
+                    k_neighbors=k_nb).fit_resample(X_tv_sel, y_trainval)
+    return Xs.astype(np.float32), ys
+
+# Quick internal val set for callbacks (15% of original trainval)
+X_ftrain_s, X_fval_s, y_ftrain_s, y_fval_s = train_test_split(
+    X_tv_sel, y_trainval,
+    test_size=0.15, random_state=SEED, stratify=y_trainval)
+
+y_fval_cat_s = to_categorical(y_fval_s, NUM_CLASSES)
+
+seed_models     = []
+seed_val_accs   = []
+prob_seed_accum = np.zeros((len(X_te_sel), NUM_CLASSES), dtype=np.float32)
+
+print(f"Training {len(M_SEEDS)}-member multi-seed ensemble ...\n")
+t0 = time.time()
+
+for s_idx, seed in enumerate(M_SEEDS):
+    np.random.seed(seed)
+    tf.random.set_seed(seed)
+
+    X_sm_s, y_sm_s = get_smote_data(seed)
+    y_sm_cat_s = to_categorical(y_sm_s, NUM_CLASSES)
+
+    cw_s = compute_class_weight('balanced',
+                                 classes=np.unique(y_sm_s), y=y_sm_s)
+
+    m = build_dsern_slim(INPUT_DIM_SEL, NUM_CLASSES)
+
+    ckpt_s = str(CKPT_DIR / f'seed_{seed:03d}.weights.h5')
+    cbs_s = [
+        ModelCheckpoint(ckpt_s, monitor='val_accuracy',
+                        save_best_only=True,
+                        save_weights_only=True, verbose=0),
+        EarlyStopping(monitor='val_accuracy',
+                      patience=70, restore_best_weights=True, verbose=0),
+        CosineWarmupLR(total_epochs=TOTAL_MAX_EPOCHS,
+                       warmup_epochs=WARMUP_EP),
+    ]
+
+    m.fit(X_sm_s, y_sm_cat_s,
+          validation_data = (X_fval_s, y_fval_cat_s),
+          epochs          = TOTAL_MAX_EPOCHS,
+          batch_size      = 32,
+          callbacks       = cbs_s,
+          class_weight    = dict(enumerate(cw_s)),
+          verbose         = 0)
+
+    m.load_weights(ckpt_s)
+    seed_models.append(m)
+
+    prob_m  = m.predict(X_te_sel, verbose=0)
+    prob_seed_accum += prob_m
+    val_acc = accuracy_score(y_fval_s,
+                              np.argmax(m.predict(X_fval_s, verbose=0), axis=1))
+    seed_val_accs.append(val_acc)
+    print(f"  Seed {seed}  val_acc={val_acc:.4f}  "
+          f"(running ensemble test acc="
+          f"{accuracy_score(y_test, np.argmax(prob_seed_accum/(s_idx+1),axis=1)):.4f})")
+
+prob_seed_ensemble = prob_seed_accum / len(M_SEEDS)
+y_pred_seed_ens    = np.argmax(prob_seed_ensemble, axis=1)
+
+print(f"\n  Multi-seed ensemble test accuracy : "
+      f"{accuracy_score(y_test, y_pred_seed_ens):.4f}")
+print(f"  Training time : {(time.time()-t0)/60:.1f} min")
+print("FIX 5 complete.")
+
+================================================================================
+CELL 8: 4089 chars
+================================================================================
+# ══════════════════════════════════════════════════════════════════════
+#  FIX 6: Bayesian hyperparameter optimisation with Optuna.
+# ══════════════════════════════════════════════════════════════════════
+
+# Fixed internal val split for the search (same every trial)
+X_opt_tr, X_opt_val, y_opt_tr, y_opt_val = train_test_split(
+    X_tv_sel, y_trainval,
+    test_size=0.20, random_state=SEED, stratify=y_trainval)
+
+
+def objective(trial):
+    # ── Suggest hyperparameters ────────────────────────────────────
+    units_stem = trial.suggest_categorical('units_stem',  [32, 48, 64, 96])
+    units_res  = trial.suggest_categorical('units_res',   [32, 48, 64])
+    head_units = trial.suggest_categorical('head_units',  [16, 24, 32])
+    drop_stem  = trial.suggest_float('drop_stem',  0.20, 0.55, step=0.05)
+    drop_res   = trial.suggest_float('drop_res',   0.15, 0.45, step=0.05)
+    drop_head  = trial.suggest_float('drop_head',  0.05, 0.25, step=0.05)
+    lr         = trial.suggest_float('lr',         1e-4, 2e-3, log=True)
+    wd         = trial.suggest_float('wd',         1e-5, 1e-3, log=True)
+    ls         = trial.suggest_categorical('label_smoothing',
+                                            [0.0, 0.03, 0.05, 0.08, 0.10])
+    batch_size = trial.suggest_categorical('batch_size', [16, 32])
+
+    # ── SMOTE ─────────────────────────────────────────────────────
+    min_cls = int(np.bincount(y_opt_tr).min())
+    k_nb    = min(5, min_cls - 1)
+    if k_nb >= 1:
+        Xs, ys = SMOTE(random_state=SEED,
+                       k_neighbors=k_nb).fit_resample(X_opt_tr, y_opt_tr)
+    else:
+        Xs, ys = X_opt_tr, y_opt_tr
+
+    y_tr_cat  = to_categorical(ys,        NUM_CLASSES)
+    y_val_cat = to_categorical(y_opt_val, NUM_CLASSES)
+
+    # ── Build trial model ──────────────────────────────────────────
+    m = build_dsern_slim(INPUT_DIM_SEL, NUM_CLASSES,
+                          units       = (units_stem, units_res),
+                          head_units  = head_units,
+                          dropouts    = (drop_stem, drop_res, drop_head),
+                          lr          = lr,
+                          weight_decay= wd,
+                          label_smoothing=ls)
+
+    cbs = [EarlyStopping(monitor='val_accuracy',
+                         patience=40, restore_best_weights=True, verbose=0),
+           CosineWarmupLR(total_epochs=250, warmup_epochs=10,
+                          lr_max=lr)]
+
+    hist = m.fit(Xs, y_tr_cat,
+                 validation_data=(X_opt_val, y_val_cat),
+                 epochs=250, batch_size=batch_size,
+                 callbacks=cbs,
+                 class_weight=dict(enumerate(
+                     compute_class_weight('balanced',
+                                          classes=np.unique(ys), y=ys))),
+                 verbose=0)
+
+    val_acc = max(hist.history['val_accuracy'])
+    return val_acc
+
+
+N_TRIALS = 80      # ~20-30 min on T4 GPU; raise to 150 for publication
+
+study = optuna.create_study(direction='maximize',
+                             sampler=optuna.samplers.TPESampler(seed=SEED),
+                             pruner=optuna.pruners.MedianPruner())
+study.optimize(objective, n_trials=N_TRIALS,
+               show_progress_bar=True)
+
+best = study.best_params
+best_val_acc = study.best_value
+print(f"\n  Best val_accuracy : {best_val_acc:.4f}")
+print(f"  Best params       :")
+for k, v in best.items():
+    print(f"    {k:20s}: {v}")
+
+with open(MODEL_DIR / 'optuna_best.json', 'w') as f:
+    json.dump({'best_val_acc': best_val_acc, 'params': best}, f, indent=2)
+
+# ── Optuna visualisation ──────────────────────────────────────────────
+try:
+    from optuna.visualization.matplotlib import (
+        plot_optimization_history, plot_param_importances)
+    fig, axes = plt.subplots(1, 2, figsize=(15, 5))
+    plot_optimization_history(study, target_name='val_accuracy', ax=axes[0])
+    plot_param_importances(study, ax=axes[1])
+    plt.tight_layout()
+    plt.savefig(FIG_DIR / 'fix6_optuna.png', dpi=200)
+    plt.show()
+except Exception as e:
+    print(f"  (Optuna plot skipped: {e})")
+
+print("FIX 6 complete.")
+
+================================================================================
+CELL 9: 2541 chars
+================================================================================
+# ══════════════════════════════════════════════════════════════════════
+#  Final: retrain slim DSERN with Optuna best params, 7-seed ensemble,
+#  and evaluate against the original 30% holdout.
+# ══════════════════════════════════════════════════════════════════════
+
+def build_best():
+    return build_dsern_slim(
+        input_dim       = INPUT_DIM_SEL,
+        num_classes     = NUM_CLASSES,
+        units           = (best['units_stem'], best['units_res']),
+        head_units      = best['head_units'],
+        dropouts        = (best['drop_stem'], best['drop_res'],
+                           best['drop_head']),
+        lr              = best['lr'],
+        weight_decay    = best['wd'],
+        label_smoothing = best['label_smoothing'],
+    )
+
+
+prob_best_accum = np.zeros((len(X_te_sel), NUM_CLASSES), dtype=np.float32)
+best_seed_models = []
+
+print("Retraining best configuration with 7-seed ensemble ...\n")
+t0 = time.time()
+
+for s_idx, seed in enumerate(M_SEEDS):
+    np.random.seed(seed); tf.random.set_seed(seed)
+    X_sm_b, y_sm_b = get_smote_data(seed)
+    y_sm_b_cat = to_categorical(y_sm_b, NUM_CLASSES)
+    cw_b = compute_class_weight('balanced',
+                                 classes=np.unique(y_sm_b), y=y_sm_b)
+
+    m = build_best()
+    ckpt_b = str(CKPT_DIR / f'best_seed_{seed:03d}.weights.h5')
+
+    m.fit(X_sm_b, y_sm_b_cat,
+          validation_data=(X_fval_s, y_fval_cat_s),
+          epochs=TOTAL_MAX_EPOCHS,
+          batch_size=best.get('batch_size', 32),
+          callbacks=[
+              ModelCheckpoint(ckpt_b, monitor='val_accuracy',
+                              save_best_only=True,
+                              save_weights_only=True, verbose=0),
+              EarlyStopping(monitor='val_accuracy',
+                            patience=70, restore_best_weights=True,
+                            verbose=0),
+              CosineWarmupLR(TOTAL_MAX_EPOCHS, WARMUP_EP,
+                             lr_max=best['lr']),
+          ],
+          class_weight=dict(enumerate(cw_b)),
+          verbose=0)
+
+    m.load_weights(ckpt_b)
+    best_seed_models.append(m)
+    prob_best_accum += m.predict(X_te_sel, verbose=0)
+
+    curr_ens_acc = accuracy_score(
+        y_test, np.argmax(prob_best_accum/(s_idx+1), axis=1))
+    print(f"  Seed {seed}  running ensemble test acc = {curr_ens_acc:.4f}")
+
+prob_final = prob_best_accum / len(M_SEEDS)
+y_pred_final = np.argmax(prob_final, axis=1)
+
+elapsed = (time.time()-t0)/60
+print(f"\n  Final ensemble training time: {elapsed:.1f} min")
+print("Final retraining complete.")
+
+================================================================================
+CELL 10: 3541 chars
+================================================================================
+# ══════════════════════════════════════════════════════════════════════
+#  Full evaluation metrics + confusion matrix + comparison table
+# ══════════════════════════════════════════════════════════════════════
+
+final_acc  = accuracy_score(y_test, y_pred_final)
+final_prec = precision_score(y_test, y_pred_final,
+                              average='weighted', zero_division=0)
+final_rec  = recall_score(y_test, y_pred_final,
+                           average='weighted', zero_division=0)
+final_f1   = f1_score(y_test, y_pred_final,
+                       average='weighted', zero_division=0)
+try:
+    final_auc = roc_auc_score(to_categorical(y_test, NUM_CLASSES),
+                               prob_final, multi_class='ovr', average='weighted')
+except Exception:
+    final_auc = float('nan')
+
+# ── Per-class report ──────────────────────────────────────────────────
+print("=" * 60)
+print("  DSERN v2 — HOLDOUT TEST RESULTS")
+print("=" * 60)
+print(f"  Accuracy  : {final_acc *100:.2f}%")
+print(f"  Precision : {final_prec*100:.2f}%")
+print(f"  Recall    : {final_rec *100:.2f}%")
+print(f"  F1-Score  : {final_f1  *100:.2f}%")
+print(f"  ROC-AUC   : {final_auc :.4f}")
+print()
+print(classification_report(y_test, y_pred_final,
+                             target_names=CLASS_NAMES, digits=4))
+
+# ── Confusion Matrix ──────────────────────────────────────────────────
+cm = confusion_matrix(y_test, y_pred_final)
+cm_norm = cm.astype(float) / cm.sum(axis=1, keepdims=True)
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+fig.suptitle('DSERN v2 (Improved) -- Confusion Matrix on 30% Holdout',
+             fontsize=14, fontweight='bold')
+
+for ax_i, (mat, title, fmt_fn) in enumerate([
+        (cm,      '(a) Counts',         lambda v: str(int(v))),
+        (cm_norm, '(b) Row-Normalised', lambda v: f'{v:.2%}')]):
+    im = axes[ax_i].imshow(mat, cmap='Blues', vmin=0,
+                           vmax=1.0 if ax_i else mat.max())
+    plt.colorbar(im, ax=axes[ax_i], fraction=0.046, pad=0.04)
+    axes[ax_i].set(xticks=range(NUM_CLASSES), yticks=range(NUM_CLASSES),
+                   xticklabels=CLASS_NAMES, yticklabels=CLASS_NAMES,
+                   xlabel='Predicted', ylabel='True', title=title)
+    axes[ax_i].set_xticklabels(CLASS_NAMES, rotation=20, ha='right', fontsize=9)
+    thresh = mat.max() / 2.0
+    for i in range(mat.shape[0]):
+        for j in range(mat.shape[1]):
+            axes[ax_i].text(j, i, fmt_fn(mat[i,j]),
+                           ha='center', va='center', fontsize=12,
+                           fontweight='bold',
+                           color='white' if mat[i,j] > thresh else 'black')
+
+plt.tight_layout(rect=[0, 0, 1, 0.95])
+plt.savefig(FIG_DIR / 'fig8_v2_confusion_matrix.pdf')
+plt.savefig(FIG_DIR / 'fig8_v2_confusion_matrix.png')
+plt.show()
+
+# ── ROC Curves ────────────────────────────────────────────────────────
+y_test_bin = to_categorical(y_test, NUM_CLASSES)
+fig, ax = plt.subplots(figsize=(8, 7))
+for cls_i, cn in enumerate(CLASS_NAMES):
+    fpr, tpr, _ = roc_curve(y_test_bin[:, cls_i], prob_final[:, cls_i])
+    auc_val = roc_auc_score(y_test_bin[:, cls_i], prob_final[:, cls_i])
+    ax.plot(fpr, tpr, lw=2, label=f'{cn} (AUC={auc_val:.3f})')
+ax.plot([0,1],[0,1],'k--',lw=0.8)
+ax.set(xlabel='False Positive Rate', ylabel='True Positive Rate',
+       title=f'DSERN v2 -- ROC Curves [macro-AUC={final_auc:.3f}]')
+ax.legend(loc='lower right'); ax.grid(alpha=0.3)
+plt.tight_layout()
+plt.savefig(FIG_DIR / 'fig9_v2_roc.pdf')
+plt.savefig(FIG_DIR / 'fig9_v2_roc.png')
+plt.show()
+print("Figures saved.")
+
+================================================================================
+CELL 11: 4474 chars
+================================================================================
+# ══════════════════════════════════════════════════════════════════════
+#  Updated comparison table + final IEEE-ready summary
+# ══════════════════════════════════════════════════════════════════════
+
+improved_row = pd.DataFrame([{
+    'Method'       : 'DSERN-Slim + Optuna + 7-seed Ens [Ours v2]',
+    'Accuracy (%)'  : round(final_acc *100, 2),
+    'Precision (%)' : round(final_prec*100, 2),
+    'Recall (%)'    : round(final_rec *100, 2),
+    'F1-Score (%)'  : round(final_f1  *100, 2),
+    'Dataset'       : 'SHLS',
+    'Optimiser'     : 'AdamW+Cosine+Optuna',
+}])
+comp_df_v2 = pd.concat([comp_df, improved_row], ignore_index=True)
+comp_df_v2.to_csv(MODEL_DIR / 'comparison_table_v2.csv', index=False)
+
+print("=" * 80)
+print("  COMPARISON TABLE: Sleep Disorder Classification")
+print("=" * 80)
+print(comp_df_v2[['Method','Accuracy (%)','Precision (%)','Recall (%)','F1-Score (%)']
+             ].to_string(index=False))
+print("=" * 80)
+
+# ── Comparison bar chart ──────────────────────────────────────────────
+fig, ax = plt.subplots(figsize=(15, 6))
+methods = comp_df_v2['Method'].tolist()
+x       = np.arange(len(methods))
+ww      = 0.20
+cols    = ['#1565C0','#E53935','#F57F17','#2E7D32']
+
+for i, (col_name, col_c) in enumerate(zip(
+        ['Accuracy (%)','Precision (%)','Recall (%)','F1-Score (%)'], cols)):
+    ax.bar(x + i*ww, comp_df_v2[col_name], ww,
+           label=col_name, color=col_c, edgecolor='k', lw=0.5, alpha=0.85)
+
+ax.axhline(92.92, color='black', lw=1.2, linestyle='--',
+           label='Baseline 92.92%')
+ax.set(xticks=x + 1.5*ww,
+       ylabel='Score (%)',
+       title='Performance Comparison: DSERN v2 (Improved) vs. Alshammari (2024)',
+       ylim=[50, 108])
+ax.set_xticklabels(methods, rotation=22, ha='right', fontsize=8)
+ax.legend(loc='lower right', fontsize=8, ncol=2)
+ax.grid(axis='y', alpha=0.3)
+
+# Highlight our v2 model
+ax.axvspan(x[-1] - 0.05, x[-1] + 4*ww + 0.05, alpha=0.10, color='gold')
+
+plt.tight_layout()
+plt.savefig(FIG_DIR / 'fig10_v2_comparison.pdf')
+plt.savefig(FIG_DIR / 'fig10_v2_comparison.png')
+plt.show()
+
+# ── Save all results ──────────────────────────────────────────────────
+v2_results = {
+    'accuracy'  : final_acc,
+    'precision' : final_prec,
+    'recall'    : final_rec,
+    'f1'        : final_f1,
+    'roc_auc'   : final_auc,
+    'rskf_mean_acc' : float(rskf_df['accuracy'].mean()),
+    'rskf_std_acc'  : float(rskf_df['accuracy'].std()),
+    'optuna_best_params' : best,
+    'optuna_best_val_acc': best_val_acc,
+    'n_features_selected': INPUT_DIM_SEL,
+    'selected_features'  : selected_names,
+    'ensemble_seeds'     : M_SEEDS,
+}
+with open(MODEL_DIR / 'results_v2.json', 'w') as f:
+    json.dump(v2_results, f, indent=2)
+
+np.save(MODEL_DIR / 'y_pred_v2.npy',  y_pred_final)
+np.save(MODEL_DIR / 'prob_v2.npy',    prob_final)
+
+# ── Final summary ─────────────────────────────────────────────────────
+border = "=" * 65
+print(f"\n{border}")
+print("  DSERN v2 -- IMPROVED RESULTS SUMMARY")
+print(border)
+print(f"  Architecture  : Slim DSERN (Optuna-tuned, ~5-10K params)")
+print(f"  Features      : {INPUT_DIM_SEL}/{len(FEAT_NAMES)}  (MI-selected)")
+print(f"  Ensemble      : {len(M_SEEDS)}-seed x full trainval")
+print(f"  LR schedule   : Cosine annealing + linear warm-up")
+print(f"\n  RSKF CV ({N_REPEATS}x{N_SPLITS})")
+print(f"    Accuracy  : {rskf_df['accuracy'].mean()*100:.2f} +/- "
+      f"{rskf_df['accuracy'].std()*100:.2f}%")
+print(f"    F1-Score  : {rskf_df['f1'].mean()*100:.2f} +/- "
+      f"{rskf_df['f1'].std()*100:.2f}%")
+print(f"\n  Holdout Test (n={len(X_test)})")
+print(f"    Accuracy  : {final_acc *100:.2f}%")
+print(f"    Precision : {final_prec*100:.2f}%")
+print(f"    Recall    : {final_rec *100:.2f}%")
+print(f"    F1-Score  : {final_f1  *100:.2f}%")
+print(f"    ROC-AUC   : {final_auc :.4f}")
+print(f"\n  vs. Alshammari (2024) ANN+GA baseline : 92.92%")
+baseline = 92.92
+delta = final_acc * 100 - baseline
+print(f"  Absolute improvement : {delta:+.2f} pp")
+if delta > 0:
+    print(f"  >>> TARGET ACHIEVED <<<")
+else:
+    print(f"  Gap remaining: {abs(delta):.2f} pp  (try increasing N_TRIALS or K_FEATURES)")
+print(f"\n  v1 Single  : {v1_results['single_model']['accuracy']*100:.2f}%")
+print(f"  v1 Ensemble: {v1_results['ensemble']['accuracy']*100:.2f}%")
+print(f"  v2 Ensemble: {final_acc*100:.2f}%  "
+      f"({final_acc*100 - v1_results['single_model']['accuracy']*100:+.2f} pp vs v1 single)")
+print(border)
+print("  All v2 artifacts saved to Google Drive.")
+print(border)
+
+================================================================================
+CELL 12: 0 chars
+================================================================================
+
+
+================================================================================
+CELL 13: 241 chars
+================================================================================
+timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+CHAMPION_MODEL_DIR = MODEL_DIR / f'dsern_v2_champion_{timestamp}'
+CHAMPION_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+
+print(f"Champion Model Directory created at: {CHAMPION_MODEL_DIR}")
+
+================================================================================
+CELL 14: 470 chars
+================================================================================
+print("Copying best-performing individual ensemble model weights...")
+for seed in M_SEEDS:
+    source_path = CKPT_DIR / f'best_seed_{seed:03d}.weights.h5'
+    destination_path = CHAMPION_MODEL_DIR / f'best_seed_{seed:03d}.weights.h5'
+    if source_path.exists():
+        shutil.copy(source_path, destination_path)
+        print(f"  Copied {source_path.name}")
+    else:
+        print(f"  Warning: {source_path.name} not found.")
+
+print("Finished copying model weights.")
+
+================================================================================
+CELL 15: 204 chars
+================================================================================
+print("Saving final ensemble predictions...")
+np.save(CHAMPION_MODEL_DIR / 'y_pred_v2.npy', y_pred_final)
+np.save(CHAMPION_MODEL_DIR / 'prob_v2.npy', prob_final)
+print("Final ensemble predictions saved.")
+
+================================================================================
+CELL 16: 184 chars
+================================================================================
+print("Saving comprehensive v2 results...")
+with open(CHAMPION_MODEL_DIR / 'results_v2.json', 'w') as f:
+    json.dump(v2_results, f, indent=2)
+print("Comprehensive v2 results saved.")
+
+================================================================================
+CELL 17: 269 chars
+================================================================================
+print(f"Champion DSERN v2 model achieved an accuracy of: {final_acc * 100:.2f}%")
+if final_acc * 100 > 93.0:
+    print("Confirmation: The champion model accuracy successfully surpasses 93%.")
+else:
+    print("Warning: The champion model accuracy does not surpass 93%.")
+
+================================================================================
+CELL 18: 0 chars
+================================================================================
+
+

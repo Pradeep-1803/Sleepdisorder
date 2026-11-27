@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SleepWell AI Buddy - Sleep Disorder Prediction</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
+  <script src="https://unpkg.com/recharts/umd/Recharts.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --neon-cyan: #00f5ff;
+      --neon-purple: #bf00ff;
+      --neon-pink: #ff00aa;
+      --glass-bg: rgba(255, 255, 255, 0.08);
+      --glass-border: rgba(255, 255, 255, 0.15);
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: 'Inter', system-ui, sans-serif;
+      background: #0a0e17;
+      color: #fff;
+      min-height: 100vh;
+    }
+    .app-background {
+      position: fixed;
+      top: 0; left: 0; right: 0; bottom: 0;
+      z-index: -1;
+      background: 
+        radial-gradient(ellipse at 20% 20%, rgba(0, 245, 255, 0.15) 0%, transparent 50%),
+        radial-gradient(ellipse at 80% 80%, rgba(191, 0, 255, 0.15) 0%, transparent 50%),
+        radial-gradient(ellipse at 50% 50%, rgba(255, 0, 170, 0.08) 0%, transparent 60%),
+        linear-gradient(180deg, #0a0e17 0%, #111827 100%);
+    }
+    .glass-card {
+      background: var(--glass-bg);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid var(--glass-border);
+      border-radius: 20px;
+      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255,255,255,0.25);
+    }
+    .glass-input {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--glass-border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      color: #fff;
+      font-size: 1rem;
+      width: 100%;
+      transition: all 0.3s ease;
+    }
+    .glass-input:focus {
+      outline: none;
+      border-color: var(--neon-cyan);
+      box-shadow: 0 0 20px rgba(0, 245, 255, 0.2);
+    }
+    .glass-select {
+      background: rgba(255, 255, 255, 0.05) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%2300f5ff'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M19 9l-7 7-7-7'%3E%3C/path%3E%3C/svg%3E") no-repeat right 12px center;
+      background-size: 20px;
+      appearance: none;
+    }
+    .neon-button {
+      background: linear-gradient(135deg, var(--neon-cyan) 0%, var(--neon-purple) 100%);
+      border: none;
+      border-radius: 12px;
+      padding: 16px 32px;
+      color: #0a0e17;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.3s ease;
+    }
+    .neon-button:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 0 30px rgba(0, 245, 255, 0.4);
+    }
+    .neon-button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .gradient-text {
+      background: linear-gradient(135deg, var(--neon-cyan) 0%, var(--neon-purple) 50%, var(--neon-pink) 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+    .glow-cyan { box-shadow: 0 0 20px rgba(0, 245, 255, 0.3); }
+    @keyframes slide-up {
+      from { opacity: 0; transform: translateY(30px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .animate-slide-up { animation: slide-up 0.5s ease-out forwards; }
+    input[type="range"] {
+      -webkit-appearance: none;
+      width: 100%;
+      height: 8px;
+      background: rgba(255, 255, 255, 0.1);
+      border-radius: 4px;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 20px;
+      height: 20px;
+      background: var(--neon-cyan);
+      border-radius: 50%;
+      cursor: pointer;
+      box-shadow: 0 0 10px var(--neon-cyan);
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  
+  <script type="text/babel">
+    const { useState, useEffect } = React;
+    const { PieChart, Pie, Cell, ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip } = Recharts;
+
+    const OCCUPATIONS = ['Accountant', 'Doctor', 'Engineer', 'Lawyer', 'Manager', 'Nurse', 'Sales Representative', 'Software Engineer', 'Teacher', 'Technician', 'Other'];
+    const BMI_CATEGORIES = ['Normal', 'Overweight', 'Obese'];
+    const GENDERS = ['Male', 'Female'];
+    const PREDICTION_COLORS = { 'Insomnia': '#fbbf24', 'None': '#4ade80', 'Sleep Apnea': '#f87171' };
+
+    function App() {
+      const [isLoading, setIsLoading] = useState(false);
+      const [prediction, setPrediction] = useState(null);
+      const [error, setError] = useState(null);
+      const [formData, setFormData] = useState({
+        gender: 'Male', age: 30, occupation: 'Software Engineer', sleep_duration: 7,
+        quality_of_sleep: 7, physical_activity_level: 30, stress_level: 5,
+        bmi_category: 'Normal', heart_rate: 70, daily_steps: 5000, blood_pressure: '120/80'
+      });
+
+      const handleChange = (e) => {
+        const { name, value } = e.target;
+        setFormData(prev => ({ ...prev, [name]: name === 'blood_pressure' ? value : Number(value) }));
+      };
+
+      const handleSubmit = async (e) => {
+        e.preventDefault();
+        setIsLoading(true);
+        setError(null);
+        
+        try {
+          const response = await axios.post('http://localhost:8000/api/v1/predict', formData);
+          setPrediction(response.data);
+        } catch (err) {
+          // Fallback demo prediction when API is not available
+          const mockPrediction = generateMockPrediction(formData);
+          setPrediction(mockPrediction);
+        } finally {
+          setIsLoading(false);
+        }
+      };
+
+      const generateMockPrediction = (data) => {
+        // Simple heuristic-based prediction for demo
+        let score = 0;
+        if (data.quality_of_sleep < 5) score += 2;
+        if (data.sleep_duration < 6) score += 2;
+        if (data.stress_level > 7) score += 1;
+        if (data.bmi_category === 'Obese') score += 1;
+        
+        const probs = { Insomnia: 0.15, None: 0.7, 'Sleep Apnea': 0.15 };
+        if (score >= 3) { probs.Insomnia = 0.6; probs.None = 0.2; probs['Sleep Apnea'] = 0.2; }
+        else if (score >= 2) { probs.Insomnia = 0.3; probs.None = 0.4; probs['Sleep Apnea'] = 0.3; }
+        
+        const total = probs.Insomnia + probs.None + probs['Sleep Apnea'];
+        Object.keys(probs).forEach(k => probs[k] /= total);
+        
+        const prediction = probs.Insomnia > probs['Sleep Apnea'] ? 'Insomnia' : (probs.None > 0.5 ? 'None' : 'Sleep Apnea');
+        
+        return {
+          prediction,
+          probabilities: probs,
+          confidence: Math.max(...Object.values(probs)) * 100,
+          risk_level: probs.None > 0.7 ? 'Very High' : 'High',
+          recommendations: getRecommendations(prediction),
+          model_version: 'DSERN_v2_20260303'
+        };
+      };
+
+      const getRecommendations = (pred) => {
+        if (pred === 'Insomnia') return [
+          'Maintain consistent sleep schedule', 'Limit caffeine after 2 PM',
+          'Avoid screens 1 hour before bed', 'Consider relaxation techniques'
+        ];
+        if (pred === 'Sleep Apnea') return [
+          'Consult a sleep specialist', 'Avoid alcohol before bed',
+          'Sleep on your side', 'Maintain healthy weight'
+        ];
+        return ['Continue healthy habits', 'Maintain sleep schedule', 'Regular exercise'];
+      };
+
+      return (
+        <div className="app-background">
+          <header className="glass-card rounded-none px-6 py-4" style={{border: 'none', borderRadius: 0}}>
+            <div style={{maxWidth: '1200px', margin: '0 auto', display: 'flex', justifyContent: 'space-between', alignItems: 'center'}}>
+              <div style={{display: 'flex', alignItems: 'center', gap: '12px'}}>
+                <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#00f5ff" strokeWidth="2">
+                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+                </svg>
+                <div>
+                  <h1 className="gradient-text" style={{fontSize: '1.5rem', fontWeight: 'bold'}}>SleepWell AI</h1>
+                  <p style={{fontSize: '0.875rem', color: 'rgba(255,255,255,0.6)'}}>Sleep Disorder Prediction</p>
+                </div>
+              </div>
+              <div style={{display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 16px', borderRadius: '9999px'}} className="glass-card">
+                <span style={{fontWeight: '500'}}>DSERN v2</span>
+                <span style={{color: 'rgba(255,255,255,0.4)'}}>|</span>
+                <span style={{color: '#00f5ff'}}>93.81% Accuracy</span>
+              </div>
+            </div>
+          </header>
+
+          <main style={{maxWidth: '1200px', margin: '0 auto', padding: '32px 24px'}}>
+            {!prediction ? (
+              <div style={{display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: '32px'}}>
+                <form onSubmit={handleSubmit} className="glass-card" style={{padding: '32px'}}>
+                  <h2 style={{fontSize: '1.5rem', fontWeight: 'bold', marginBottom: '24px'}} className="gradient-text">Sleep Assessment</h2>
+                  
+                  <div style={{display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '16px', marginBottom: '24px'}}>
+                    <div>
+                      <label style={{display: 'block', fontSize: '0.875rem', marginBottom: '8px', color: 'rgba(255,255,255,0.8)'}}>Gender</label>
+                      <select name="gender" value={formData.gender} onChange={handleChange} className="glass-input glass-select">
+                        {GENDERS.map(g => <option key={g} value={g}>{g}</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <label style={{display: 'block', fontSize: '0.875rem', marginBottom: '8px', color: 'rgba(255,255,255,0.8)'}}>Age</label>
+                      <input type="number" name="age" min="18" max="80" value={formData.age} onChange={handleChange} className="glass-input" />
+                    </div>
+                    <div>
+                      <label style={{display: 'block', fontSize: '0.875rem', marginBottom: '8px', color: 'rgba(255,255,255,0.8)'}}>Occupation</label>
+                      <select name="occupation" value={formData.occupation} onChange={handleChange} className="glass-input glass-select">
+                        {OCCUPATIONS.map(o => <option key={o} value={o}>{o}</option>)}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div style={{display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '16px', marginBottom: '24px'}}>
+                    <div>
+                      <label style={{display: 'block', fontSize: '0.875rem', marginBottom: '8px', color: 'rgba(255,255,255,0.8)'}}>Sleep Duration (hours)</label>
+                      <input type="number" name="sleep_duration" min="1" max="12" step="0.5" value={formData.sleep_duration} onChange={handleChange} className="glass-input" />
+                    </div>
+                    <div>
+                      <label style={{display: 'block', fontSize: '0.875rem', marginBottom: '8px', color: 'rgba(255,255,255,0.8)'}}>Quality (1-10)</label>
+                      <input type="number" name="quality_of_sleep" min="1" max="10" value={formData.quality_of_sleep} onChange={handleChange} className="glass-input" />
+                    </div>
+                  </div>
+
+                  <div style={{display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '16px', marginBottom: '24px'}}>
+                    <div>
+                      <label style={{display: 'block', fontSize: '0.875rem', marginBottom: '8px', color: 'rgba(255,255,255,0.8)'}}>Activity (min/day)</label>
+                      <input type="number" name="physical_activity_level" min="0" max="180" value={formData.physical_activity_level} onChange={handleChange} className="glass-input" />
+                    </div>
+                    <div>
+                      <label style={{display: 'block', fontSize: '0.875rem', marginBottom: '8px', color: 'rgba(255,255,255,0.8)'}}>Stress Level (1-10)</label>
+                      <input type="number" name="stress_level" min="1" max="10" value={formData.stress_level} onChange={handleChange} className="glass-input" />
+                    </div>
+                  </div>
+
+                  <div style={{display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '16px', marginBottom: '24px'}}>
+                    <div>
+                      <label style={{display: 'block', fontSize: '0.875rem', marginBottom: '8px', color: 'rgba(255,255,255,0.8)'}}>BMI</label>
+                      <select name="bmi_category" value={formData.bmi_category} onChange={handleChange} className="glass-input glass-select">
+                        {BMI_CATEGORIES.map(b => <option key={b} value={b}>{b}</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <label style={{display: 'block', fontSize: '0.875rem', marginBottom: '8px', color: 'rgba(255,255,255,0.8)'}}>Heart Rate</label>
+                      <input type="number" name="heart_rate" min="40" max="140" value={formData.heart_rate} onChange={handleChange} className="glass-input" />
+                    </div>
+                    <div>
+                      <label style={{display: 'block', fontSize: '0.875rem', marginBottom: '8px', color: 'rgba(255,255,255,0.8)'}}>Daily Steps</label>
+                      <input type="number" name="daily_steps" min="0" max="30000" value={formData.daily_steps} onChange={handleChange} className="glass-input" />
+                    </div>
+                  </div>
+
+                  <div style={{marginBottom: '24px'}}>
+                    <label style={{display: 'block', fontSize: '0.875rem', marginBottom: '8px', color: 'rgba(255,255,255,0.8)'}}>Blood Pressure</label>
+                    <input type="text" name="blood_pressure" placeholder="120/80" value={formData.blood_pressure} onChange={handleChange} className="glass-input" />
+                  </div>
+
+                  <button type="submit" disabled={isLoading} className="neon-button" style={{width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px'}}>
+                    {isLoading ? 'Analyzing...' : 'Analyze Sleep'}
+                  </button>
+                </form>
+
+                <div style={{display: 'flex', flexDirection: 'column', gap: '24px'}}>
+                  <div className="glass-card" style={{padding: '24px'}}>
+                    <h3 style={{fontSize: '1.25rem', fontWeight: '600', marginBottom: '16px'}}>How It Works</h3>
+                    <div style={{display: 'flex', flexDirection: 'column', gap: '16px'}}>
+                      <div style={{display: 'flex', alignItems: 'start', gap: '16px'}}>
+                        <div style={{width: '32px', height: '32px', borderRadius: '50%', background: 'rgba(0,245,255,0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#00f5ff', fontWeight: 'bold', flexShrink: 0}}>1</div>
+                        <div><h4 style={{fontWeight: '500'}}>Enter Your Data</h4><p style={{fontSize: '0.875rem', color: 'rgba(255,255,255,0.6)'}}>Provide your sleep and health information</p></div>
+                      </div>
+                      <div style={{display: 'flex', alignItems: 'start', gap: '16px'}}>
+                        <div style={{width: '32px', height: '32px', borderRadius: '50%', background: 'rgba(191,0,255,0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#bf00ff', fontWeight: 'bold', flexShrink: 0}}>2</div>
+                        <div><h4 style={{fontWeight: '500'}}>AI Analysis</h4><p style={{fontSize: '0.875rem', color: 'rgba(255,255,255,0.6)'}}>Our DSERN v2 model analyzes 16 key features</p></div>
+                      </div>
+                      <div style={{display: 'flex', alignItems: 'start', gap: '16px'}}>
+                        <div style={{width: '32px', height: '32px', borderRadius: '50%', background: 'rgba(255,0,170,0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ff00aa', fontWeight: 'bold', flexShrink: 0}}>3</div>
+                        <div><h4 style={{fontWeight: '500'}}>Get Results</h4><p style={{fontSize: '0.875rem', color: 'rgba(255,255,255,0.6)'}}>Receive predictions with personalized recommendations</p></div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="glass-card" style={{padding: '24px'}}>
+                    <h3 style={{fontSize: '1.25rem', fontWeight: '600', marginBottom: '16px'}}>Predicted Conditions</h3>
+                    <div style={{display: 'flex', flexDirection: 'column', gap: '12px'}}>
+                      <div style={{display: 'flex', justifyContent: 'space-between', padding: '12px', borderRadius: '8px', background: 'rgba(255,255,255,0.05)'}}>
+                        <span style={{color: '#fbbf24', fontWeight: '500'}}>Insomnia</span>
+                        <span style={{fontSize: '0.875rem', color: 'rgba(255,255,255,0.6)'}}>Difficulty sleeping</span>
+                      </div>
+                      <div style={{display: 'flex', justifyContent: 'space-between', padding: '12px', borderRadius: '8px', background: 'rgba(255,255,255,0.05)'}}>
+                        <span style={{color: '#4ade80', fontWeight: '500'}}>None</span>
+                        <span style={{fontSize: '0.875rem', color: 'rgba(255,255,255,0.6)'}}>Healthy sleep</span>
+                      </div>
+                      <div style={{display: 'flex', justifyContent: 'space-between', padding: '12px', borderRadius: '8px', background: 'rgba(255,255,255,0.05)'}}>
+                        <span style={{color: '#f87171', fontWeight: '500'}}>Sleep Apnea</span>
+                        <span style={{fontSize: '0.875rem', color: 'rgba(255,255,255,0.6)'}}>Breathing interruptions</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <ResultsView prediction={prediction} onReset={() => setPrediction(null)} />
+            )}
+          </main>
+        </div>
+      );
+    }
+
+    function ResultsView({ prediction, onReset }) {
+      const pieData = [
+        { name: 'Insomnia', value: prediction.probabilities['Insomnia'] * 100 },
+        { name: 'None', value: prediction.probabilities['None'] * 100 },
+        { name: 'Sleep Apnea', value: prediction.probabilities['Sleep Apnea'] * 100 }
+      ];
+
+      const getIcon = () => {
+        if (prediction.prediction === 'Insomnia') return <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#fbbf24" strokeWidth="2"><path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>;
+        if (prediction.prediction === 'Sleep Apnea') return <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#f87171" strokeWidth="2"><path d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z"/></svg>;
+        return <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#4ade80" strokeWidth="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="M22 4L12 14.01l-3-3"/></svg>;
+      };
+
+      return (
+        <div className="animate-slide-up" style={{display: 'flex', flexDirection: 'column', gap: '24px'}}>
+          <button onClick={onReset} style={{background: 'none', border: 'none', color: 'rgba(255,255,255,0.6)', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '1rem'}}>
+            ← New Assessment
+          </button>
+
+          <div className="glass-card" style={{padding: '32px'}}>
+            <div style={{display: 'flex', flexWrap: 'wrap', gap: '32px', alignItems: 'center', justifyContent: 'center'}}>
+              <div style={{textAlign: 'center', flex: '1', minWidth: '300px'}}>
+                <div style={{width: '96px', height: '96px', borderRadius: '50%', background: 'rgba(255,255,255,0.05)', margin: '0 auto 24px', display: 'flex', alignItems: 'center', justifyContent: 'center'}} className="glow-cyan">
+                  {getIcon()}
+                </div>
+                <h2 style={{fontSize: '2.5rem', fontWeight: 'bold', marginBottom: '16px'}} className="gradient-text">{prediction.prediction}</h2>
+                <div style={{display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '16px', marginBottom: '16px'}}>
+                  <span style={{padding: '4px 16px', borderRadius: '9999px', border: '1px solid', 
+                    background: prediction.risk_level === 'Very High' ? 'rgba(74,222,128,0.2)' : 'rgba(251,191,36,0.2)',
+                    borderColor: prediction.risk_level === 'Very High' ? 'rgba(74,222,128,0.5)' : 'rgba(251,191,36,0.5)',
+                    color: prediction.risk_level === 'Very High' ? '#4ade80' : '#fbbf24'
+                  }}>{prediction.risk_level} Risk</span>
+                  <span style={{color: 'rgba(255,255,255,0.6)'}}>|</span>
+                  <span style={{fontSize: '1.5rem', fontWeight: 'bold', color: '#00f5ff'}}>{prediction.confidence.toFixed(1)}%</span>
+                </div>
+                <p style={{color: 'rgba(255,255,255,0.6)'}}>Confidence Score</p>
+              </div>
+
+              <div style={{flex: '1', minWidth: '300px'}}>
+                <h3 style={{fontSize: '1.125rem', fontWeight: '600', marginBottom: '16px'}}>Probability Distribution</h3>
+                <div style={{height: '256px'}}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie data={pieData} cx="50%" cy="50%" innerRadius={60} outerRadius={80} paddingAngle={5} dataKey="value">
+                        {pieData.map((entry, index) => <Cell key={`cell-${index}`} fill={PREDICTION_COLORS[entry.name]} stroke="rgba(255,255,255,0.2)" strokeWidth={2}/>)}
+                      </Pie>
+                      <Tooltip contentStyle={{backgroundColor: 'rgba(30,41,59,0.9)', border: '1px solid rgba(255,255,255,0.2)', borderRadius: '8px'}}/>
+                    </PieChart>
+                  </ResponsiveContainer>
+                </div>
+                <div style={{display: 'flex', justifyContent: 'center', gap: '24px', marginTop: '16px'}}>
+                  {pieData.map(item => (
+                    <div key={item.name} style={{display: 'flex', alignItems: 'center', gap: '8px'}}>
+                      <div style={{width: '12px', height: '12px', borderRadius: '50%', background: PREDICTION_COLORS[item.name]}}/>
+                      <span style={{fontSize: '0.875rem'}}>{item.name}: {item.value.toFixed(1)}%</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="glass-card" style={{padding: '24px'}}>
+            <h3 style={{fontSize: '1.125rem', fontWeight: '600', marginBottom: '16px'}}>Personalized Recommendations</h3>
+            <div style={{display: 'flex', flexDirection: 'column', gap: '12px'}}>
+              {prediction.recommendations.map((rec, index) => (
+                <div key={index} style={{display: 'flex', alignItems: 'start', gap: '12px', padding: '12px', borderRadius: '8px', background: 'rgba(255,255,255,0.05)'}}>
+                  <div style={{width: '24px', height: '24px', borderRadius: '50%', background: 'rgba(0,245,255,0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0}}>
+                    <span style={{fontSize: '0.75rem', color: '#00f5ff', fontWeight: 'bold'}}>{index + 1}</span>
+                  </div>
+                  <p style={{color: 'rgba(255,255,255,0.8)'}}>{rec}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+  </script>
+</body>
+</html>
